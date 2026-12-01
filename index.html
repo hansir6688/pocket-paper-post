@@ -13,33 +13,73 @@
   </style>
 </head>
 <body>
-  <main><p id="status" role="status">正在拆开信封…</p><button id="retry" type="button" hidden>再试一次</button></main>
+  <main><p id="status" role="status">正在拆开信封…</p><button id="retry" type="button" hidden>继续打开</button></main>
   <script>
-    (async () => {
-      const status = document.getElementById('status');
-      const encoded = location.hash.slice(1);
-      if (!/^[a-zA-Z0-9_-]{22}$/.test(encoded)) {
-        status.textContent = '用收到的完整链接，或扫随信附上的二维码打开。';
+    const manifest = {"version":"371c46446c30","chunks":["./p/371c46446c30/01.bin","./p/371c46446c30/02.bin","./p/371c46446c30/03.bin","./p/371c46446c30/04.bin","./p/371c46446c30/05.bin","./p/371c46446c30/06.bin","./p/371c46446c30/07.bin","./p/371c46446c30/08.bin","./p/371c46446c30/09.bin","./p/371c46446c30/10.bin","./p/371c46446c30/11.bin"]};
+    const statusLine = document.getElementById('status');
+    const retry = document.getElementById('retry');
+    const fragment = location.hash.slice(1);
+    const received = new Map();
+    function join(parts){
+      const bytes = new Uint8Array(parts.reduce((s,part)=>s+part.length,0));
+      let pos=0;
+      for(const part of parts){bytes.set(part,pos);pos+=part.length;}
+      return bytes;
+    }
+    async function fetchPart(path){
+      for(let attempt=0;attempt<3;attempt++){
+        const controller = new AbortController();
+        const timer=setTimeout(()=>controller.abort(),14000);
+        try{
+          const result=await fetch(path,{signal:controller.signal});
+          if(!result.ok)throw new Error('暂时无法读取');
+          const bytes=new Uint8Array(await result.arrayBuffer());
+          if(!bytes.length)throw new Error('空白信封');
+          return bytes;
+        }catch(error){
+          if(attempt===2)throw error;
+          await new Promise(done=>setTimeout(done,350*(attempt+1)));
+        }finally{clearTimeout(timer);}
+      }
+    }
+    async function readEnvelope(compact){
+      if(!compact)return fetchPart('./parcel.bin?v='+manifest.version);
+      const files=manifest.chunks;
+      const pending=files.filter(path=>!received.has(path));
+      const worker=async()=>{
+        while(pending.length){
+          const path=pending.shift();
+          received.set(path,await fetchPart(path));
+          statusLine.textContent='正在拆开信封… '+Math.round(received.size*100/files.length)+'%';
+        }
+      };
+      const outcomes=await Promise.allSettled([worker(),worker()]);
+      if(outcomes.some(o=>o.status==='rejected'))throw new Error('下载中断');
+      return join(files.map(path=>received.get(path)));
+    }
+    async function openGift(){
+      retry.hidden=true;statusLine.textContent='正在拆开信封…';
+      if(!/^[a-zA-Z0-9_-]{22}$/.test(fragment)){
+        statusLine.textContent='用收到的完整链接，或扫随信附上的二维码打开。';
         return;
       }
-      try {
-        const bytes = Uint8Array.from(atob(encoded.replace(/-/g,'+').replace(/_/g,'/') + '=='), x => x.charCodeAt(0));
-        const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['decrypt']);
-        const response = await fetch('./parcel.bin');
-        if (!response.ok) throw Error('load');
-        const parcel = new Uint8Array(await response.arrayBuffer());
-        const contents = await crypto.subtle.decrypt({name:'AES-GCM',iv:parcel.slice(0,12)},key,parcel.slice(12));
-        const page = new TextDecoder().decode(contents);
-        document.open();
-        document.write(page);
-        document.close();
-      } catch {
-        status.textContent = '礼物没能打开。请重试，或把完整链接粘贴到 Safari。';
-        const retry = document.getElementById('retry');
-        retry.hidden = false;
-        retry.onclick = () => location.reload();
+      try{
+        const bytes=Uint8Array.from(atob(fragment.replace(/-/g,'+').replace(/_/g,'/')+'=='),x=>x.charCodeAt(0));
+        const key=await crypto.subtle.importKey('raw',bytes,'AES-GCM',false,['decrypt']);
+        const compact=typeof DecompressionStream==='function';
+        const parcel=await readEnvelope(compact);
+        const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:parcel.subarray(0,12)},key,parcel.subarray(12));
+        const html=compact
+          ? await new Response(new Blob([clear]).stream().pipeThrough(new DecompressionStream('gzip'))).text()
+          : new TextDecoder().decode(clear);
+        document.open();document.write(html);document.close();
+      }catch{
+        statusLine.textContent='信封还没打开。请点一下继续，或用 Safari 打开完整链接。';
+        retry.hidden=false;
       }
-    })();
+    }
+    retry.onclick=openGift;
+    openGift();
   </script>
 </body>
 </html>
